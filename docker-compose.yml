@@ -1,5 +1,5 @@
 services:
-  # PostgreSQL for Airflow metadata
+  # ─── PostgreSQL for Airflow ───────────────────────────────────────
   postgres:
     image: postgres:15
     environment:
@@ -16,7 +16,7 @@ services:
     networks:
       - airflow_network
 
-  # PostgreSQL for MLflow (separate database)
+  # PostgreSQL for MLflow
   mlflow-postgres:
     image: postgres:15
     environment:
@@ -33,7 +33,7 @@ services:
     networks:
       - airflow_network
 
-  # MinIO S3-compatible object storage (also used as MLflow artifact store)
+  # MinIO
   minio:
     image: minio/minio:latest
     environment:
@@ -53,7 +53,7 @@ services:
     networks:
       - airflow_network
 
-  # MinIO Client - Initialize buckets
+  # MinIO Client
   minio-init:
     image: minio/mc:latest
     depends_on:
@@ -97,22 +97,14 @@ services:
       /bin/sh -c "
       uv pip install --system mlflow psycopg2-binary boto3 &&
       python -c \"
-      import os
-      import subprocess
-      import sys
-      
-      # Force the port via environment
+      import os, subprocess, sys
       os.environ['MLFLOW_PORT'] = '5001'
-      
-      # Run mlflow server with explicit args INCLUDING security settings
       cmd = [
           sys.executable, '-m', 'mlflow', 'server',
           '--backend-store-uri', 'postgresql://mlflow:mlflow@mlflow-postgres:5432/mlflow',
           '--default-artifact-root', 's3://mlflow',
-          '--host', '0.0.0.0',
-          '--port', '5001',
-          '--allowed-hosts', '*',
-          '--cors-allowed-origins', '*'
+          '--host', '0.0.0.0', '--port', '5001',
+          '--allowed-hosts', '*', '--cors-allowed-origins', '*'
       ]
       print(f'Starting MLflow with: {cmd}')
       subprocess.run(cmd)
@@ -129,8 +121,99 @@ services:
     networks:
       - airflow_network
 
+  # ─── Zookeeper (для Kafka) ────────────────────────────────────────
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper/data
+    networks:
+      - airflow_network
 
-  # Airflow Init
+  # ─── Kafka ─────────────────────────────────────────────────────────
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: [ "CMD-SHELL", "kafka-topics --bootstrap-server localhost:9092 --list || exit 1" ]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    networks:
+      - airflow_network
+
+  # ─── Detection API (FastAPI + ONNX) ────────────────────────────────
+  detection-api:
+    build: .
+    depends_on:
+      - kafka
+    volumes:
+      - ./dags:/workspace/dags
+      - dataset:/workspace/dataset
+      - ./source:/workspace/source
+      - ./config:/workspace/config
+      - experiments:/workspace/experiments
+    working_dir: /workspace
+    command: >
+      bash -c "
+      uv pip install --system onnxruntime==1.23.2 fastapi uvicorn[standard] prometheus-client python-multipart &&
+      python3 -m uvicorn source.deployment.bentoml_service:app --host 0.0.0.0 --port 5002
+      "
+    ports:
+      - "5002:5002"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5002/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    networks:
+      - airflow_network
+
+  # ─── Prometheus ────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:latest
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      - airflow_network
+
+  # ─── Grafana ───────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:latest
+    depends_on:
+      - prometheus
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards
+    ports:
+      - "3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/detection-dashboard.json
+    networks:
+      - airflow_network
+
+  # ─── Airflow Init ──────────────────────────────────────────────────
   airflow-init:
     build: .
     depends_on:
@@ -190,7 +273,6 @@ services:
       - ./source:/workspace/source
       - ./config:/workspace/config
       - experiments:/workspace/experiments
-      - airflow_home:/workspace/airflow
     working_dir: /workspace
     command: airflow webserver --port 8080
     ports:
@@ -241,3 +323,7 @@ volumes:
   mlflow_artifacts:
   airflow_home:
   minio_data:
+  zookeeper_data:
+  kafka_data:
+  prometheus_data:
+  grafana_data:
